@@ -415,3 +415,29 @@ fn a_composed_workspace_is_reopened_by_its_path() {
     assert_eq!(reopened.store.workspace_head(&workspace).unwrap(), Some(id));
     assert!(!setup.root.join(".furrow").exists());
 }
+
+#[test]
+fn a_workspace_whose_root_git_ignores_still_seals_the_composed_directory() {
+    let setup = Setup::new();
+    let parent = setup.root.parent().unwrap();
+    fs::create_dir_all(parent.join(".git/objects")).unwrap();
+    fs::write(parent.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(parent.join(".gitignore"), "work/\n").unwrap();
+    setup.write(".furrowpolicy", "gitignore\n");
+    setup.write("a.txt", "secret\n");
+    setup.write_cell("meta.json", "{}\n");
+    setup.write_cell("turns/1.json", "{}\n");
+
+    let (repository, id) = setup.seal(setup.overlay());
+
+    assert!(blob_at(&repository, &id, ".cell/meta.json").is_some());
+    assert!(blob_at(&repository, &id, ".cell/turns/1.json").is_some());
+    let tree = root_tree(&repository, &id);
+    let mut names = Vec::new();
+    tree::for_each_entry(&repository.store, &tree, |entry| {
+        names.push(String::from_utf8(entry.name).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(names, [".cell"], "Git-ignored workspace files stay out");
+}

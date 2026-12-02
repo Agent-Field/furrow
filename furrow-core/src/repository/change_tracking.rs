@@ -79,11 +79,10 @@ impl ChangeTracker {
         check_filesystem(path)?;
         self.watcher.watch(path, RecursiveMode::NonRecursive)?;
         let relative = repo.logical_path(path).context("watch outside tree")?;
-        let names: Box<dyn Iterator<Item = std::io::Result<OsString>>> =
-            match policy.tracked_children(&relative) {
-                Some(names) => Box::new(names.into_iter().map(Ok)),
-                None => repo.children(path)?,
-            };
+        let names = match repo.tracked_children(path, &relative, policy) {
+            Some(names) => names,
+            None => repo.children(path)?,
+        };
         for name in names {
             let child = repo.child_path(path, &name?);
             let Some(relative) = repo.logical_path(&child) else {
