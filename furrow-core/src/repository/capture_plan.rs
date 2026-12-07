@@ -15,6 +15,9 @@ pub struct CapturePlan {
     pub full: bool,
     /// Physical paths include the composed directory instead of its logical alias.
     pub paths: Vec<PathBuf>,
+    /// Physical paths omitted because directory enumeration or metadata access was denied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +56,12 @@ pub(super) struct PreparedPlan {
     #[serde(default)]
     watched: bool,
     candidates: BTreeMap<PathBuf, Option<Stamp>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    skipped: BTreeSet<PathBuf>,
+    /// Physical paths a delta recaptures, the composed overlay included. Only
+    /// planning reads them; a sealed plan has no use for them.
+    #[serde(skip)]
+    hints: Vec<PathBuf>,
 }
 
 /// Removes plans in one directory that are older than [`PLAN_LIFETIME`], and
@@ -99,6 +108,13 @@ pub fn prune_abandoned_plans(store_root: &Path) {
     }
 }
 
+impl PreparedPlan {
+    /// The head the plan was made against.
+    pub(super) fn head(&self) -> Option<ObjectId> {
+        self.head
+    }
+}
+
 impl FurrowRepository {
     /// Plans enumerate names and metadata, never file contents to be captured.
     pub fn capture_plan(&self, changed: Option<&[PathBuf]>) -> anyhow::Result<CapturePlan> {
@@ -131,10 +147,13 @@ impl FurrowRepository {
             full,
             watched,
             candidates: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            hints: Vec::new(),
         };
         if full {
             self.plan_directory(&self.root, &policy, &mut prepared)?;
         } else {
+            let mut hints = Vec::new();
             for path in self.with_overlay_path(changed.unwrap_or_default()) {
                 let absolute = if path.is_absolute() {
                     path
@@ -147,9 +166,13 @@ impl FurrowRepository {
                     }
                     validate_relative_path(&relative)?;
                     if !is_identity_path(&relative) && !policy.excludes_bytes(&relative) {
-                        self.plan_path(&self.physical_path(&relative)?, &policy, &mut prepared)?;
+                        hints.push(self.physical_path(&relative)?);
                     }
                 }
+            }
+            prepared.hints = hints.clone();
+            for hint in hints {
+                self.plan_path(&hint, &policy, &mut prepared)?;
             }
         }
         // Consistent database backups can also read sidecars even when only another file changed.
@@ -172,6 +195,7 @@ impl FurrowRepository {
             token,
             full,
             paths: prepared.candidates.into_keys().collect(),
+            skipped: prepared.skipped.into_iter().collect(),
         })
     }
 
@@ -267,6 +291,13 @@ impl FurrowRepository {
         let metadata = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !self.may_skip_denied(path, plan)? {
+                    return Err(anyhow::Error::new(e).context(denied_but_captured(path)));
+                }
+                plan.skipped.insert(path.to_owned());
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         };
         let directory = metadata.is_dir() && !metadata.file_type().is_symlink();
@@ -279,6 +310,71 @@ impl FurrowRepository {
     }
 
     fn plan_directory(
+        &self,
+        path: &Path,
+        policy: &CapturePolicy,
+        plan: &mut PreparedPlan,
+    ) -> anyhow::Result<()> {
+        let result = self.plan_directory_children(path, policy, plan);
+        match result {
+            Err(error)
+                if error.downcast_ref::<DeniedButCaptured>().is_none()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                if !self.may_skip_denied(path, plan)? {
+                    return Err(error.context(denied_but_captured(path)));
+                }
+                // An enumeration error can occur after some children were visited.
+                plan.candidates
+                    .retain(|candidate, _| !candidate.starts_with(path));
+                plan.skipped.insert(path.to_owned());
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// Whether a permission-denied path may be left out of this plan.
+    ///
+    /// Leaving out a path the head snapshot already holds would record it as
+    /// deleted whenever the capture rebuilds the tree around it, and rewinding
+    /// to that snapshot would delete the real files. A full capture rebuilds
+    /// everything, and a delta rebuilds every directory it recaptures, so such a
+    /// path fails the plan, as every denied path did before skipping existed.
+    /// Only a path no snapshot has captured (a privacy-protected folder, say)
+    /// is skipped freely.
+    ///
+    /// The one exception is a delta's own hint with no other hint above it: the
+    /// capture leaves that path's previous entry and its link rows alone.
+    fn may_skip_denied(&self, path: &Path, plan: &PreparedPlan) -> anyhow::Result<bool> {
+        if !plan.full {
+            let named = plan.hints.iter().any(|hint| hint == path);
+            let recaptured_from_above = plan
+                .hints
+                .iter()
+                .any(|hint| hint != path && path.starts_with(hint));
+            if named && !recaptured_from_above {
+                return Ok(true);
+            }
+        }
+        let Some(head) = plan.head else {
+            return Ok(true);
+        };
+        let Some(relative) = self.logical_path(path) else {
+            return Ok(true);
+        };
+        if relative.is_empty() {
+            return Ok(false);
+        }
+        let snapshot: Snapshot = self.store.read_struct(&head, ObjectKind::Snapshot)?;
+        Ok(self
+            .lookup_tree_path(&snapshot.root_tree, &relative)?
+            .is_none())
+    }
+
+    fn plan_directory_children(
         &self,
         path: &Path,
         policy: &CapturePolicy,
@@ -352,4 +448,30 @@ impl FurrowRepository {
             _ => bail!("capture plan no longer covers {}; re-plan", path.display()),
         }
     }
+
+    pub(super) fn skipped_capture_path(&self, path: &Path) -> bool {
+        self.capture_scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|plan| plan.skipped.iter().any(|skipped| path.starts_with(skipped)))
+    }
+}
+
+/// Rides on the error of a denied path the plan cannot leave out. The
+/// directories above it see the marker and pass the error up, so none of them
+/// takes it for a denied listing of its own and skips itself.
+#[derive(Debug)]
+struct DeniedButCaptured(String);
+
+impl std::fmt::Display for DeniedButCaptured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn denied_but_captured(path: &Path) -> DeniedButCaptured {
+    DeniedButCaptured(format!(
+        "{} is unreadable but an earlier snapshot captured it; skipping it would record it as deleted. Restore access and plan again",
+        path.display()
+    ))
 }

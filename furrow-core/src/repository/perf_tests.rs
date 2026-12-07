@@ -102,6 +102,252 @@ fn p1_complete_but_corrupt_uncommitted_trailer_is_removed() {
 }
 
 #[test]
+#[cfg(unix)]
+fn capture_plan_skips_permission_denied_directories() {
+    // Root bypasses mode bits, so it cannot reproduce this permission failure.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let blocked = f.root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("hidden"), b"unreadable subtree").unwrap();
+    let mut repo = f.attach("chat");
+    let permissions = fs::metadata(&blocked).unwrap().permissions();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::read_dir(&blocked).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let result = repo.capture_plan(None);
+    // Regaining access must not expand the screened capture scope.
+    fs::set_permissions(&blocked, permissions).unwrap();
+    let capture = result
+        .as_ref()
+        .ok()
+        .map(|plan| repo.seal_plan(None, SnapshotTrigger::AgentRun, &plan.token));
+    let plan = result.expect("an unreadable directory must not abort capture planning");
+    capture
+        .unwrap()
+        .expect("the plan must remain usable for capture");
+    let root = f.root.canonicalize().unwrap();
+    assert!(plan.full);
+    assert!(plan.paths.contains(&root.join("a")));
+    assert!(!plan
+        .paths
+        .iter()
+        .any(|path| path.starts_with(root.join("blocked"))));
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json["skipped"], serde_json::json!([root.join("blocked")]));
+}
+
+#[test]
+#[cfg(unix)]
+fn capture_plan_skips_permission_denied_entries_in_a_delta() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let blocked = f.root.join("blocked");
+    fs::create_dir_all(blocked.join("nested")).unwrap();
+    fs::write(blocked.join("nested/hidden"), b"unreadable entry").unwrap();
+    let mut repo = f.attach("chat");
+    let first = seal(&mut repo);
+    let permissions = fs::metadata(&blocked).unwrap().permissions();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = repo.capture_plan(Some(&[
+        PathBuf::from("a"),
+        PathBuf::from("blocked/nested/hidden"),
+    ]));
+    let capture = result
+        .as_ref()
+        .ok()
+        .map(|plan| repo.seal_plan(None, SnapshotTrigger::AgentRun, &plan.token));
+    fs::set_permissions(&blocked, permissions).unwrap();
+    let plan = result.expect("an inaccessible entry must not abort a delta plan");
+    let root = f.root.canonicalize().unwrap();
+    assert!(!plan.full);
+    assert_eq!(plan.paths, [root.join("a")]);
+    assert_eq!(plan.skipped, [root.join("blocked/nested/hidden")]);
+    let second = capture
+        .unwrap()
+        .expect("skipped ancestors must not be read");
+    // The entry the earlier snapshot holds for a skipped path stays; skipping
+    // it must not record it as deleted.
+    let diff = repo
+        .diff_snapshot_pair("delta".into(), first, second)
+        .unwrap();
+    assert!(diff.changes.is_empty(), "{:?}", diff.changes);
+}
+
+#[test]
+#[cfg(unix)]
+fn capture_plan_refuses_to_skip_a_directory_an_earlier_snapshot_holds() {
+    // A full capture rebuilds the tree from what it reads, so skipping a
+    // directory the head snapshot holds would record its files as deleted.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let blocked = f.root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("hidden"), b"was captured").unwrap();
+    let mut repo = f.attach("chat");
+    let first = seal(&mut repo);
+    let permissions = fs::metadata(&blocked).unwrap().permissions();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = repo.capture_plan(None);
+    fs::set_permissions(&blocked, permissions).unwrap();
+    let error = refused.expect_err("a captured directory must not be skipped");
+    assert!(error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied));
+    assert!(
+        format!("{error:#}").contains("earlier snapshot captured it"),
+        "{error:#}"
+    );
+
+    // With access back the same plan succeeds and nothing is recorded as deleted.
+    let plan = repo.capture_plan(None).unwrap();
+    assert!(plan.skipped.is_empty());
+    let second = repo
+        .seal_plan(None, SnapshotTrigger::AgentRun, &plan.token)
+        .unwrap();
+    let diff = repo
+        .diff_snapshot_pair("full".into(), first, second)
+        .unwrap();
+    assert!(diff.changes.is_empty(), "{:?}", diff.changes);
+}
+
+#[test]
+#[cfg(unix)]
+fn capture_plan_skips_a_denied_directory_no_snapshot_holds_even_with_a_head() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let mut repo = f.attach("chat");
+    seal(&mut repo);
+    let blocked = f.root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("hidden"), b"never captured").unwrap();
+    let permissions = fs::metadata(&blocked).unwrap().permissions();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = repo.capture_plan(None);
+    let capture = result
+        .as_ref()
+        .ok()
+        .map(|plan| repo.seal_plan(None, SnapshotTrigger::AgentRun, &plan.token));
+    fs::set_permissions(&blocked, permissions).unwrap();
+    let plan = result.expect("a directory no snapshot holds can be skipped");
+    capture
+        .unwrap()
+        .expect("the plan must remain usable for capture");
+    let root = f.root.canonicalize().unwrap();
+    assert!(plan.full);
+    assert_eq!(plan.skipped, [root.join("blocked")]);
+}
+
+#[test]
+#[cfg(unix)]
+fn capture_plan_refuses_a_delta_that_recaptures_a_directory_holding_a_denied_path() {
+    // A delta that recaptures `dir` rebuilds it from what it can read. An entry
+    // the head holds below it, left out for a denied listing, would be recorded
+    // as deleted, so the plan fails rather than skip it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let private = f.root.join("dir/private");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("file"), b"captured earlier").unwrap();
+    fs::write(f.root.join("dir/visible"), b"v1").unwrap();
+    let mut repo = f.attach("chat");
+    let first = seal(&mut repo);
+    fs::write(f.root.join("dir/visible"), b"v2").unwrap();
+    let permissions = fs::metadata(&private).unwrap().permissions();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    let from_above = repo.capture_plan(Some(&[PathBuf::from("dir")]));
+    let named_below_a_hint =
+        repo.capture_plan(Some(&[PathBuf::from("dir/private"), PathBuf::from("dir")]));
+    fs::set_permissions(&private, permissions).unwrap();
+    for refused in [from_above, named_below_a_hint] {
+        let error = refused.expect_err("a captured directory must not be skipped");
+        assert!(
+            format!("{error:#}").contains("earlier snapshot captured it"),
+            "{error:#}"
+        );
+    }
+
+    // With access back the delta succeeds and the entry the head holds stays.
+    let plan = repo.capture_plan(Some(&[PathBuf::from("dir")])).unwrap();
+    assert!(plan.skipped.is_empty());
+    let second = repo
+        .seal_plan(None, SnapshotTrigger::AgentRun, &plan.token)
+        .unwrap();
+    let diff = repo
+        .diff_snapshot_pair("delta".into(), first, second)
+        .unwrap();
+    let changed: Vec<_> = diff.changes.iter().map(|c| c.path.as_str()).collect();
+    assert!(changed.contains(&"dir/visible"), "{changed:?}");
+    assert!(
+        !changed.iter().any(|path| path.starts_with("dir/private")),
+        "{changed:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_plan_made_against_another_head_does_not_seal() {
+    // The plan decided what to omit by reading its head. If the snapshot's
+    // parent is another head, sealing it would record the difference as deletions.
+    let f = Fixture::new();
+    let mut repo = f.attach("chat");
+    seal(&mut repo);
+    let plan = repo.capture_plan(None).unwrap();
+    let file = repo
+        .workspace_data_dir()
+        .join("capture-plans")
+        .join(format!("{}.json", plan.token));
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    stored["head"] = serde_json::Value::Null;
+    *repo.capture_scope.borrow_mut() = Some(serde_json::from_value(stored).unwrap());
+    let error = repo
+        .seal(None, SnapshotTrigger::AgentRun, None)
+        .expect_err("a plan for another head must not seal");
+    repo.capture_scope.borrow_mut().take();
+    assert!(format!("{error:#}").contains("stale"), "{error:#}");
+}
+
+// A path below a regular file is ENOTDIR on Unix. Windows reports it as
+// not-found, which the planner treats as a path that is gone.
+#[test]
+#[cfg(unix)]
+fn capture_plan_propagates_non_permission_io_errors() {
+    let f = Fixture::new();
+    let mut repo = f.attach("chat");
+    seal(&mut repo);
+    let error = repo
+        .capture_plan(Some(&[PathBuf::from("a/child")]))
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+}
+
+#[test]
+fn capture_plan_without_skips_preserves_the_wire_format() {
+    let f = Fixture::new();
+    let plan = f.attach("chat").capture_plan(None).unwrap();
+    let json = serde_json::to_value(&plan).unwrap();
+    assert!(json.get("skipped").is_none());
+    let decoded: CapturePlan = serde_json::from_value(json).unwrap();
+    assert!(decoded.skipped.is_empty());
+    assert_eq!(decoded.paths, plan.paths);
+}
+
+#[test]
 fn p3_first_delta_plan_reports_full_fallback_and_refuses_new_candidates() {
     // P3/C9: an uninitialized index cannot turn a screened delta into an unscreened walk.
     let f = Fixture::new();
