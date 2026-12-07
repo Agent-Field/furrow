@@ -1,6 +1,13 @@
 //! A persisted read scope binds a guard's screening to one capture.
 
 use super::*;
+use std::time::Duration;
+
+/// Callers seal within about thirty seconds of planning. A plan this old has
+/// been abandoned by a caller that re-planned, crashed, timed out or exited.
+const PLAN_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+const PLANS_DIR: &str = "capture-plans";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturePlan {
@@ -53,10 +60,56 @@ pub(super) struct PreparedPlan {
     skipped: BTreeSet<PathBuf>,
 }
 
+/// Removes plans in one directory that are older than [`PLAN_LIFETIME`], and
+/// temporary files a writer left before renaming them into place. A seal that
+/// read its plan keeps the bytes; one that had not reads nothing and is asked
+/// to re-plan. Removal is best effort: a plan that remains is only disk space.
+fn prune_plans(directory: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = name.starts_with(".tmp")
+            || name.strip_suffix(".json").is_some_and(|token| {
+                token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        // A modification time in the future reads as fresh.
+        let expired = || {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| {
+                    now.duration_since(modified)
+                        .is_ok_and(|age| age > PLAN_LIFETIME)
+                })
+        };
+        if ours && expired() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Removes abandoned plans from every timeline in a store, including ones
+/// that never plan again. Visits only the workspace directories and their
+/// plans, never the objects.
+pub fn prune_abandoned_plans(store_root: &Path) {
+    let Ok(workspaces) = fs::read_dir(store_root.join("workspaces")) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for workspace in workspaces.flatten() {
+        prune_plans(&workspace.path().join(PLANS_DIR), now);
+    }
+}
+
 impl FurrowRepository {
     /// Plans enumerate names and metadata, never file contents to be captured.
     pub fn capture_plan(&self, changed: Option<&[PathBuf]>) -> anyhow::Result<CapturePlan> {
         let _operation = crate::writer_wait::Operation::start();
+        let directory = self.workspace_data_dir().join(PLANS_DIR);
+        prune_plans(&directory, SystemTime::now());
         let policy = self.load_policy()?;
         let (tracked, _) = self.tracked_changes()?;
         let watched = changed.is_none() && tracked.is_some();
@@ -116,7 +169,6 @@ impl FurrowRepository {
         }
         let bytes = serde_json::to_vec(&prepared)?;
         let token = blake3::hash(&bytes).to_hex().to_string();
-        let directory = self.workspace_data_dir().join("capture-plans");
         fs::create_dir_all(&directory)?;
         // Replacing a complete file is sufficient: plans are disposable and never authoritative state.
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
@@ -143,7 +195,7 @@ impl FurrowRepository {
         );
         let path = self
             .workspace_data_dir()
-            .join("capture-plans")
+            .join(PLANS_DIR)
             .join(format!("{token}.json"));
         let bytes = fs::read(&path).context("capture plan is absent; re-plan")?;
         anyhow::ensure!(
@@ -269,11 +321,10 @@ impl FurrowRepository {
         let relative = self
             .logical_path(path)
             .context("plan directory outside tree")?;
-        let children: Box<dyn Iterator<Item = std::io::Result<OsString>>> =
-            match policy.tracked_children(&relative) {
-                Some(names) => Box::new(names.into_iter().map(Ok)),
-                None => self.children(path)?,
-            };
+        let children = match self.tracked_children(path, &relative, policy) {
+            Some(names) => names,
+            None => self.children(path)?,
+        };
         for name in children {
             let child = self.child_path(path, &name?);
             if child.starts_with(self.store.root()) || child == self.root.join(".furrow") {
@@ -290,8 +341,8 @@ impl FurrowRepository {
         Ok(())
     }
 
-    /// SQLite opens journal names internally, so scoped backups read an isolated copy of screened bytes.
-    pub(super) fn stage_scoped_database(
+    /// SQLite opens journal names internally, so backups read an isolated copy of verified captured bytes.
+    pub(super) fn stage_captured_database(
         &self,
         source: &Path,
         temp_dir: &Path,
@@ -302,10 +353,12 @@ impl FurrowRepository {
             let mut name = source.as_os_str().to_owned();
             name.push(suffix);
             let path = PathBuf::from(name);
-            if !path.try_exists()? {
-                continue;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
             }
-            let blob = self.capture_file(&path)?;
+            let blob = self.read_file_guarded(&path, true)?.blob;
             let blob: Blob = self.store.read_struct(&blob, ObjectKind::Blob)?;
             let mut output = File::create(staged.path().join(format!("db{suffix}")))?;
             for chunk in blob.chunks {

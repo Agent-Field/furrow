@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize as SerdeSerialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -590,6 +590,9 @@ impl FurrowRepository {
         timeline: Option<&str>,
     ) -> anyhow::Result<Self> {
         let _operation = crate::writer_wait::Operation::start();
+        if timeline.is_none() {
+            ensure_watched(data_dir, root, overlay.is_some())?;
+        }
         Self::open_timeline_store(
             ObjectStore::open(data_dir.join(STORE_DIR))?,
             root,
@@ -1010,6 +1013,13 @@ impl FurrowRepository {
         Ok(report)
     }
 
+    /// Checks the global store's object index against its pack; see
+    /// [`ObjectStore::verify_index`].
+    pub fn verify_global(deep: bool) -> anyhow::Result<crate::store::IndexCheck> {
+        let _operation = crate::writer_wait::Operation::start();
+        ObjectStore::open(data_root()?.join(STORE_DIR))?.verify_index(deep)
+    }
+
     pub fn budget_global(
         max_store_bytes: Option<u64>,
         reserved_free_bytes: Option<u64>,
@@ -1031,10 +1041,22 @@ impl FurrowRepository {
     }
 
     pub fn estimate(root: &Path) -> anyhow::Result<CaptureEstimate> {
+        Self::estimate_timeline(root, None)
+    }
+
+    pub fn estimate_timeline(
+        root: &Path,
+        timeline: Option<&str>,
+    ) -> anyhow::Result<CaptureEstimate> {
         let _operation = crate::writer_wait::Operation::start();
         let root = root.canonicalize()?;
         let store = ObjectStore::open(data_root()?.join(STORE_DIR))?;
-        estimate::calculate(&root, &store)
+        match timeline.filter(|_| crate::chunker::journal_chunks_enabled()) {
+            Some(timeline) => {
+                estimate::calculate_for_workspace(&root, &store, &timeline_workspace_id(timeline)?)
+            }
+            None => estimate::calculate(&root, &store),
+        }
     }
 
     pub fn claims(&self) -> anyhow::Result<Vec<ClaimRecord>> {
@@ -3716,7 +3738,10 @@ impl FurrowRepository {
         });
         let mut root_tree = existing_root;
         for relative in dirty_directories {
-            if policy.excludes_bytes(&relative) {
+            // The snapshot root still holds the composed overlay when Git ignores
+            // the workspace itself. Its children have already been filtered.
+            let composed_root = relative.is_empty() && self.overlay.is_some();
+            if policy.excludes_bytes(&relative) && !composed_root {
                 index.remove_subtree(&relative)?;
                 continue;
             }
@@ -3780,10 +3805,10 @@ impl FurrowRepository {
             .context("directory is outside the tree")?;
         let mut tree = tree::Builder::new(&self.store);
 
-        let tracked = policy.tracked_children(&relative);
+        let tracked = self.tracked_children(path, &relative, policy);
         let tracked_only = tracked.is_some();
-        let children: Box<dyn Iterator<Item = std::io::Result<OsString>>> = match tracked {
-            Some(names) => Box::new(names.into_iter().map(Ok)),
+        let children = match tracked {
+            Some(names) => names,
             None => self.children(path)?,
         };
         for child_name in children {
@@ -3837,11 +3862,18 @@ impl FurrowRepository {
         // Windows supplies metadata with FindFirstFile/FindNextFile. Feed the
         // existing disk-backed index directly, then build in its byte order;
         // sorting names first would discard that metadata and reopen each file.
+        let overlay = self
+            .overlay
+            .as_ref()
+            .filter(|overlay| path == self.root && overlay.source().is_dir());
         if let Some(names) = policy.tracked_children(&relative) {
             let listed = fs::read_dir(path)?
                 .map(|entry| entry.map(|entry| (entry.file_name(), entry)))
                 .collect::<std::io::Result<std::collections::HashMap<_, _>>>()?;
             for name in names {
+                if overlay.is_some() && name.as_bytes() == overlay::NAME {
+                    continue;
+                }
                 let child_path = path.join(name);
                 let child_relative = self
                     .logical_path(&child_path)
@@ -3879,13 +3911,16 @@ impl FurrowRepository {
                     index.upsert(&child_relative, &relative, &entry)?;
                 }
             }
+            if let Some(overlay) = overlay {
+                if !policy.excludes_bytes(overlay::NAME) {
+                    if let Some(entry) = self.capture_path_entry(overlay.source(), index, policy)? {
+                        index.upsert(overlay::NAME, &relative, &entry)?;
+                    }
+                }
+            }
             let tree_id = self.rebuild_indexed_directory(index, &relative)?;
             return Ok(tree_id);
         }
-        let overlay = self
-            .overlay
-            .as_ref()
-            .filter(|overlay| path == self.root && overlay.source().is_dir());
         for child in fs::read_dir(path)? {
             let child = child?;
             if overlay.is_some() && child.file_name().as_bytes() == overlay::NAME {
@@ -3969,6 +4004,24 @@ impl FurrowRepository {
         names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let names = names.into_iter().map(Ok);
         Ok(match &self.overlay {
+            Some(overlay) if path == self.root && overlay.source().is_dir() => {
+                Box::new(WithOverlay::new(names))
+            }
+            _ => Box::new(names),
+        })
+    }
+
+    /// The names Git still tracks under a directory it ignores, or None when
+    /// the walk lists the directory itself. The root's overlay is composed, not
+    /// a workspace file, so Git ignoring the root does not drop it.
+    fn tracked_children(
+        &self,
+        path: &Path,
+        relative: &[u8],
+        policy: &CapturePolicy,
+    ) -> Option<Box<dyn Iterator<Item = std::io::Result<OsString>>>> {
+        let names = policy.tracked_children(relative)?.into_iter().map(Ok);
+        Some(match &self.overlay {
             Some(overlay) if path == self.root && overlay.source().is_dir() => {
                 Box::new(WithOverlay::new(names))
             }
@@ -4388,6 +4441,10 @@ impl FurrowRepository {
 
     /// Reads a file into the store, retrying while it changes underneath.
     fn read_file(&self, path: &Path) -> anyhow::Result<FileRead> {
+        self.read_file_guarded(path, false)
+    }
+
+    fn read_file_guarded(&self, path: &Path, no_follow: bool) -> anyhow::Result<FileRead> {
         #[cfg(all(test, windows))]
         windows_tests::CONTENT_READS.with(|count| count.set(count.get() + 1));
         for _ in 0..3 {
@@ -4396,7 +4453,11 @@ impl FurrowRepository {
             if self.capture_scope.borrow().is_some() && self.logical_path(path).is_some() {
                 self.check_capture_path(path, &fs::symlink_metadata(path)?)?;
             }
-            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let mut file = if no_follow {
+                open_sqlite_capture_file(path)?
+            } else {
+                File::open(path).with_context(|| format!("open {}", path.display()))?
+            };
             let before = file
                 .metadata()
                 .with_context(|| format!("stat open file {}", path.display()))?;
@@ -4406,22 +4467,90 @@ impl FurrowRepository {
             let xattrs = self.capture_xattrs(path)?;
             #[cfg(windows)]
             let identity = crate::platform::handle_identity(&file)?;
-            let chunked = self.store_chunks(file)?;
-            let after = fs::metadata(path).with_context(|| format!("restat {}", path.display()))?;
+            let mut reused = None;
+            let mut sqlite = false;
+            if crate::chunker::journal_chunks_enabled() && crate::chunker::is_journal(path) {
+                if let Some(relative) = self.logical_path(path) {
+                    if let Some((id, expected)) = crate::blob::recorded_for_path(
+                        &self.store,
+                        &self.workspace_id,
+                        &relative,
+                        before.len(),
+                    )? {
+                        let mut first = true;
+                        let mut missing = false;
+                        if crate::blob::visit_matching_chunks(
+                            &expected,
+                            &mut file,
+                            |chunk, bytes| {
+                                if first {
+                                    sqlite = sqlite_adapter::has_header(bytes);
+                                    first = false;
+                                }
+                                if !self.store.contains_object(&chunk.id)? {
+                                    missing = true;
+                                }
+                                Ok(())
+                            },
+                        )? {
+                            // A matching prefix must not repair a layout whose later chunks differ.
+                            if missing {
+                                if !stable_metadata(&before, &file.metadata()?)
+                                    || !stable_metadata(&before, &fs::metadata(path)?)
+                                {
+                                    continue;
+                                }
+                                file.rewind()?;
+                                if !crate::blob::visit_matching_chunks(
+                                    &expected,
+                                    &mut file,
+                                    |chunk, bytes| {
+                                        if !self.store.contains_object(&chunk.id)? {
+                                            self.store.put_bytes(ObjectKind::Chunk, bytes)?;
+                                        }
+                                        Ok(())
+                                    },
+                                )? {
+                                    continue;
+                                }
+                            }
+                            reused = Some(id);
+                        } else {
+                            file.rewind()?;
+                        }
+                    }
+                }
+            }
+            let chunked = if reused.is_none() {
+                Some(self.store_chunks(file, path)?)
+            } else {
+                None
+            };
+            let after = if no_follow {
+                fs::symlink_metadata(path)
+            } else {
+                fs::metadata(path)
+            }
+            .with_context(|| format!("restat {}", path.display()))?;
             if stable_metadata(&before, &after) {
-                let blob = self.store.put_struct(
-                    ObjectKind::Blob,
-                    &Blob {
-                        chunks: chunked.chunks,
-                        total_len: chunked.total_len,
-                    },
-                )?;
+                let blob = if let Some(chunked) = chunked {
+                    sqlite = chunked.sqlite;
+                    self.store.put_struct(
+                        ObjectKind::Blob,
+                        &Blob {
+                            chunks: chunked.chunks,
+                            total_len: chunked.total_len,
+                        },
+                    )?
+                } else {
+                    reused.expect("verified journal Blob")
+                };
                 return Ok(FileRead {
                     blob,
                     xattrs,
                     #[cfg(windows)]
                     identity,
-                    sqlite: chunked.sqlite,
+                    sqlite,
                     stat: after,
                     read_at_nanos,
                 });
@@ -4433,8 +4562,8 @@ impl FurrowRepository {
         )
     }
 
-    fn store_chunks(&self, file: File) -> anyhow::Result<Chunked> {
-        let mut stream = ChunkStream::new(BufReader::with_capacity(256 * 1024, file));
+    fn store_chunks(&self, file: File, path: &Path) -> anyhow::Result<Chunked> {
+        let mut stream = ChunkStream::for_path(BufReader::with_capacity(256 * 1024, file), path);
         let mut chunked = Chunked::default();
         while let Some(chunk) = stream.next_chunk()? {
             let id = self.store.put_bytes(ObjectKind::Chunk, &chunk)?;
@@ -4510,15 +4639,10 @@ impl FurrowRepository {
                     self.check_capture_path(&sidecar, &metadata)?;
                 }
             }
-            let staged = if self.capture_scope.borrow().is_some() {
-                Some(self.stage_scoped_database(&path, &temp_dir)?)
-            } else {
-                None
-            };
-            let source = staged
-                .as_ref()
-                .map(|d| d.path().join("db"))
-                .unwrap_or_else(|| path.clone());
+            // SQLite read-only opens can still create or modify source WAL sidecars.
+            // Open only verified private captured bytes, for ordinary and scoped capture alike.
+            let staged = self.stage_captured_database(&path, &temp_dir)?;
+            let source = staged.path().join("db");
             match sqlite_adapter::consistent_backup(&source, &temp_dir) {
                 Ok(backup) => {
                     let blob = self.capture_file(backup.file.path())?;
@@ -4658,8 +4782,14 @@ impl FurrowRepository {
         }
         path.extend_from_slice(&name);
 
+        if before.is_none()
+            && after
+                .as_ref()
+                .is_some_and(|entry| entry.kind == EntryKind::SocketMarker)
+        {
+            return Ok(());
+        }
         let parent_selected = selected(&path, selections);
-        #[cfg(windows)]
         let change_start = changes.len();
         if parent_selected {
             changes.push(RewindChange {
@@ -4690,12 +4820,15 @@ impl FurrowRepository {
         // A changed child needs its container's recorded time restored too.
         // Prune the container only when recursive comparison found no actual
         // child changes, including when nested stale times changed tree IDs.
-        #[cfg(windows)]
-        if parent_selected
-            && changes.len() == change_start + 1
-            && directory_metadata_matches(before.as_ref(), after.as_ref())
-        {
-            changes.pop();
+        if parent_selected && changes.len() == change_start + 1 {
+            let metadata_matches =
+                directory_target_only_difference(before.as_ref(), after.as_ref());
+            #[cfg(windows)]
+            let metadata_matches =
+                metadata_matches || directory_metadata_matches(before.as_ref(), after.as_ref());
+            if metadata_matches {
+                changes.pop();
+            }
         }
         Ok(())
     }
@@ -4769,7 +4902,9 @@ impl FurrowRepository {
     fn path_matches_entry(&self, path: &Path, entry: &TreeEntry) -> anyhow::Result<bool> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(entry.kind == EntryKind::SocketMarker);
+            }
             Err(error) => return Err(error.into()),
         };
         let file_type = metadata.file_type();
@@ -4796,8 +4931,35 @@ impl FurrowRepository {
                 return Ok(false);
             }
             let blob = self.capture_file(path)?;
-            if Some(blob) != entry.target {
-                return Ok(false);
+            #[cfg(test)]
+            journal_tests::after_verification_capture();
+            let expected = entry.target.context("file has no Blob")?;
+            if blob != expected {
+                let file = File::open(path)?;
+                let before = file.metadata()?;
+                if !before.is_file() || !stable_metadata(&metadata, &before) {
+                    return Ok(false);
+                }
+                #[cfg(windows)]
+                let identity = crate::platform::handle_identity(&file)?;
+                let reader = BufReader::new(&file);
+                #[cfg(test)]
+                let reader = journal_tests::VerificationReader(reader);
+                if !crate::blob::matches_reader(&self.store, &expected, None, reader)? {
+                    return Ok(false);
+                }
+                let after = file.metadata()?;
+                let named = fs::symlink_metadata(path)?;
+                if !named.is_file()
+                    || !stable_metadata(&before, &after)
+                    || !stable_metadata(&after, &named)
+                {
+                    return Ok(false);
+                }
+                #[cfg(windows)]
+                if crate::platform::path_identity(path)? != Some(identity) {
+                    return Ok(false);
+                }
             }
         }
         if matches!(entry.kind, EntryKind::File | EntryKind::Directory)
@@ -5345,6 +5507,29 @@ fn write_family_id(
     Ok(())
 }
 
+const NOT_WATCHED: &str = "this repository is not watched; run `furrow watch` first";
+
+/// Fails as opening would for a folder the store has never watched, before the
+/// store is opened: the answer is in the workspace folder and the store's
+/// per-workspace records, so it costs no catalog or pack work. Any other
+/// outcome, including an unreadable path, is left to the open itself.
+fn ensure_watched(data_dir: &Path, root: &Path, composed: bool) -> anyhow::Result<()> {
+    let Ok(root) = root.canonicalize() else {
+        return Ok(());
+    };
+    if IdentityHome::of(composed) == IdentityHome::Workspace
+        && read_workspace_file(&root)?.is_some()
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        ObjectStore::find_workspace_in(&data_dir.join(STORE_DIR), root.as_os_str().as_bytes())?
+            .is_some(),
+        NOT_WATCHED
+    );
+    Ok(())
+}
+
 /// Where the ids that name a workspace are kept. An ordinary workspace carries
 /// them in its own `.furrow/` folder, which survives the store being moved. A
 /// composed workspace belongs to a caller that owns a store of its own and
@@ -5399,7 +5584,7 @@ impl IdentityHome {
         }
         let id = store
             .find_workspace(root.as_os_str().as_bytes())?
-            .context("this repository is not watched; run `furrow watch` first")?;
+            .context(NOT_WATCHED)?;
         if self == Self::Workspace {
             write_workspace_file(root, &id)?;
         }
@@ -5487,6 +5672,37 @@ fn now() -> (i64, u32) {
 
 fn metadata_time(metadata: &fs::Metadata) -> (i64, u32) {
     (metadata.mtime(), metadata.mtime_nsec().max(0) as u32)
+}
+
+fn open_sqlite_capture_file(path: &Path) -> anyhow::Result<File> {
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file() || before.file_type().is_symlink() {
+        bail!(
+            "SQLite capture requires a regular non-symlink file: {}",
+            path.display()
+        );
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || !stable_metadata(&before, &opened) {
+        bail!(
+            "SQLite capture source changed while opening: {}",
+            path.display()
+        );
+    }
+    Ok(file)
 }
 
 fn stable_metadata(before: &fs::Metadata, after: &fs::Metadata) -> bool {
@@ -6256,15 +6472,21 @@ mod hardlink_tests;
 mod odd_names_tests;
 #[cfg(all(test, unix))]
 mod seal_tests;
+#[cfg(test)]
+mod unwatched_tests;
 #[cfg(all(test, windows))]
 mod windows_tests;
 
 mod capture_plan;
-pub use capture_plan::CapturePlan;
+pub use capture_plan::{prune_abandoned_plans, CapturePlan};
 mod change_tracking;
 
 #[cfg(test)]
+mod journal_tests;
+#[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod plan_prune_tests;
 
 fn capture_rules_changed(root: &Path, path: &Path) -> bool {
     changed_path_matches(root, path, POLICY_FILE_BYTES)

@@ -7,6 +7,8 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
+#[cfg(unix)]
+mod archive;
 mod exchange;
 
 #[derive(Parser)]
@@ -29,6 +31,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(unix)]
+    Archive {
+        #[command(subcommand)]
+        command: archive::Archive,
+    },
     /// List every capture candidate before screening it, with a token for turn-end.
     CapturePlan {
         #[command(flatten)]
@@ -308,6 +315,12 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check the object index against the pack and rebuild it if they differ.
+    Verify {
+        /// Rebuild from the pack regardless, re-hashing every record.
+        #[arg(long)]
+        deep: bool,
+    },
     /// Inspect or configure the global content-store disk budget.
     Budget {
         /// Maximum physical pack size, for example 20GiB or 500MiB.
@@ -585,6 +598,8 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("FURROW_TIMELINE", timeline);
     }
     match cli.command {
+        #[cfg(unix)]
+        Command::Archive { command } => archive::run(command)?,
         Command::CapturePlan { seal } => {
             let options = seal.options()?;
             let repository = FurrowRepository::attach_timeline_in(
@@ -599,7 +614,8 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Command::Estimate => {
-            let estimate = FurrowRepository::estimate(&cli.repo)?;
+            let estimate =
+                FurrowRepository::estimate_timeline(&cli.repo, selected_timeline().as_deref())?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&estimate)?);
             } else {
@@ -769,21 +785,30 @@ fn main() -> anyhow::Result<()> {
             let mut repository = open_selected(&cli.repo, cell_dir)?;
             let target = repository.resolve_snapshot(&snapshot)?;
             let plan = repository.plan_rewind(&target, &paths)?;
-            if cli.json || dry_run {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            } else {
-                print_plan(&plan);
-            }
             if dry_run || plan.changes.is_empty() {
+                if cli.json || dry_run {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    print_plan(&plan);
+                }
                 return Ok(());
+            }
+            if !cli.json {
+                print_plan(&plan);
             }
             if !yes {
                 anyhow::ensure!(
                     io::stdin().is_terminal(),
                     "non-interactive rewind requires --yes"
                 );
-                print!("Apply this rewind? [y/N] ");
-                io::stdout().flush()?;
+                if cli.json {
+                    eprintln!("{}", serde_json::to_string_pretty(&plan)?);
+                    eprint!("Apply this rewind? [y/N] ");
+                    io::stderr().flush()?;
+                } else {
+                    print!("Apply this rewind? [y/N] ");
+                    io::stdout().flush()?;
+                }
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
                 anyhow::ensure!(answer.trim().eq_ignore_ascii_case("y"), "rewind cancelled");
@@ -1463,6 +1488,22 @@ fn main() -> anyhow::Result<()> {
                     if dry_run { "reclaimable" } else { "reclaimed" },
                     report.physical_bytes_before,
                     report.physical_bytes_after
+                );
+            }
+        }
+        Command::Verify { deep } => {
+            let check = FurrowRepository::verify_global(deep)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else {
+                println!(
+                    "{} objects indexed; {}",
+                    check.objects,
+                    if check.repaired {
+                        "the index disagreed with the pack and was rebuilt"
+                    } else {
+                        "the index agrees with the pack"
+                    }
                 );
             }
         }

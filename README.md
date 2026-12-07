@@ -99,6 +99,11 @@ furrow rewind <snapshot>                 # or the whole workspace, byte-exact
 
 Restoration covers symlinks, permissions, supported user extended attributes, hard links, SQLite (with a logically consistent image available), and Git's own mutable state. macOS system-managed attributes are omitted. On filesystems that fold case or Unicode names, rewind holds colliding names out of its plan and reports them in `held`; the snapshot retains both entries. `--dry-run` previews a rewind's impact first.
 
+SQLite backup capture opens only private copies of verified captured database and
+journal bytes; it does not open the original database through SQLite. Keep writers
+quiescent during capture. This is not an atomic snapshot across independently
+changing database and journal files; changing sources can be refused.
+
 > `.env` and the dev SQLite database, both back, both intact, after an agent ran `git clean -fdx`.
 
 ## The rest of the daily kit
@@ -134,6 +139,7 @@ The CLI is the agent API: `--json` provides command results with stable snapshot
 | `furrow events --follow` | Stream seals/conflicts/merges as NDJSON |
 | `furrow mcp` | Serve furrow over MCP for harnesses that prefer it |
 | `furrow exchange export\|published\|want\|import` | Exchange sealed object frames and track publication ledgers |
+| `furrow exchange want --path [--range]\|peek\|read` | Read one file of a relayed snapshot without fetching the rest ([docs](docs/path-read.md)) |
 | `furrow exchange rebind\|materialize` | Follow a moved workspace or restore an imported head |
 | `furrow serve --socket <path>` | Serve engine requests over a local Unix socket |
 
@@ -151,6 +157,18 @@ The load-bearing decisions, for readers who want them:
 - **An external store by default.** Ordinary workspaces keep identity pointers in `.furrow/`; deleting them is recoverable from the store. Composed workspaces keep identity entirely in the store. Exclusions (`.furrowpolicy`: `exclude node_modules`) are honored by capture, watcher, and rewind alike.
 
 Reproducible performance harness — `cargo bench -p furrow-core --bench engine` (regression ceilings and a 1M-file reference profile are available). Methodology and historical baselines: [docs/performance.md](docs/performance.md).
+
+The optional journal profile is built but off by default. Set
+`FURROW_JOURNAL_CHUNKS=1` only after every computer has this release's
+profile-independent verification. Capture and `estimate` then
+select case-insensitive `.jsonl` or `.ndjson` filename suffixes for a 32 KiB
+minimum, 64 KiB gear target and 128 KiB maximum, also closing at newlines after
+the minimum. With the switch off, every file uses the existing 64/256/1024 KiB
+profile. With the switch on, unchanged journals retain their existing Blob IDs
+across profile changes; the first edit to an old journal can export its full
+new representation.
+Formats, measurements and the two-step rollout are in the
+[journal chunking change notes](docs/journal-chunks.md).
 
 ## Honest edges
 
@@ -364,6 +382,8 @@ Plans enumerate metadata; policy and Git control files are read to determine
 eligibility. Known SQLite databases and their existing sidecars are included
 because consistent backups may read them even on a delta. Tokens are scoped to
 one timeline, folder, composed directory, and head, and are consumed by capture.
+A plan not sealed within ten minutes is treated as abandoned: the next plan on its
+timeline, or an idle daemon, removes it, and sealing it asks for a re-plan.
 
 The daemon verbs are `capture-plan` (`args.changed`, absent/null for unknown changes),
 `seal` (`args.changed`, optional `args.plan`, optional `args.durable`), and `sync`
@@ -396,3 +416,42 @@ watch limit can therefore affect large or numerous simultaneously served trees.
 A live shared writable memory mapping can change bytes without a notification
 or a new timestamp; completed mappings are detected on writable close. The
 unrestricted no-missed-change guarantee for still-live mappings remains open.
+
+
+### Verified local workspace archives
+
+On Linux and macOS, `furrow archive` stores a complete supported directory tree
+in a separate local SQLite database with deduplicated compressed chunks. This
+is local cold storage, not an encrypted relay format. Protect the archive store
+as sensitive local data, and keep the store outside the captured workspace.
+Windows builds do not expose the archive command.
+
+Stop all writers before capture and keep them stopped through verification and
+any later retirement. Capture checks for changes but does not lock applications
+or provide an atomic filesystem snapshot. The caller owns safe retirement;
+`archive` does not delete the original workspace.
+
+```sh
+furrow archive capture --store ./archives --workspace ./workspace
+# Copy the returned JSON snapshot field into snapshot:
+snapshot=SNAPSHOT_ID
+furrow archive verify --store ./archives --snapshot "$snapshot" --workspace ./workspace
+furrow archive restore --store ./archives --snapshot "$snapshot" --destination ./restored
+furrow archive verify-remainder --store ./archives --snapshot "$snapshot" --workspace ./workspace
+```
+
+Every successful command prints a versioned JSON receipt with `snapshot`,
+`files`, `logical_bytes`, and `generated_markers`. Restore requires a destination
+that does not exist, verifies the staged tree, and publishes it without replacing
+an existing destination. `verify` requires the complete captured tree;
+`verify-remainder` checks that a partially retired tree contains only unchanged
+captured entries, allowing directory changes caused by retirement.
+
+Supported state includes file bytes, directory entries, symlinks, internal hard
+links, permission bits, ownership, modification times and supported extended
+attributes. Access and creation times are not preserved. Unsupported ownership,
+ACLs, resource metadata, filesystem flags, sparse files, nested mounts, special
+files and hard links outside the workspace refuse capture. Budget limits also
+refuse oversized manifests. macOS may add a reported provenance attribute during
+restore; attributes present in the capture remain required. Keep the resident
+copy whenever capture or independent verification fails.

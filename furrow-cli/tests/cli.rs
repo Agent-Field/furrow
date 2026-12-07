@@ -339,11 +339,18 @@ fn path_rewind_restores_ignored_secret_without_touching_new_work() {
         b"TOKEN=destroyed\n"
     );
 
-    fixture
+    let applied = fixture
         .furrow()
-        .args(["rewind", &snapshot, "--paths", ".env", "--yes"])
+        .args(["--json", "rewind", &snapshot, "--paths", ".env", "--yes"])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let applied: Value = serde_json::from_slice(&applied).unwrap();
+    assert_eq!(applied["restored"], snapshot);
+    assert_eq!(applied["changes"], 1);
+    assert_eq!(applied["pre_rewind_snapshot"].as_str().unwrap().len(), 64);
     assert_eq!(
         fs::read(fixture.repo.join(".env")).unwrap(),
         b"TOKEN=original\n"
@@ -351,6 +358,35 @@ fn path_rewind_restores_ignored_secret_without_touching_new_work() {
     assert_eq!(
         fs::read(fixture.repo.join("later.txt")).unwrap(),
         b"keep this\n"
+    );
+}
+
+// A JSON caller reads stdout as one result document. A rewind that is refused
+// for lack of --yes applies nothing and must leave stdout empty, so the plan it
+// would have applied cannot be mistaken for that result.
+#[test]
+fn json_rewind_refused_without_yes_prints_nothing_and_changes_nothing() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.watch();
+    fs::write(fixture.repo.join(".env"), b"TOKEN=destroyed\n").unwrap();
+
+    let refused = fixture
+        .furrow()
+        .args(["--json", "rewind", &snapshot, "--paths", ".env"])
+        .assert()
+        .failure();
+    let output = refused.get_output();
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay empty, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("non-interactive rewind requires --yes")
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join(".env")).unwrap(),
+        b"TOKEN=destroyed\n"
     );
 }
 
@@ -4072,4 +4108,50 @@ fn concurrent_work_runs_on_one_input_ref_publish_independent_results() {
         fs::read(consumer_b.join("app.txt")).unwrap(),
         b"tracked original\n"
     );
+}
+
+#[test]
+fn verify_reports_a_sound_store_and_rebuilds_a_damaged_index() {
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("data");
+    let tree = temp.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("a.txt"), "a").unwrap();
+    let run = |args: &[&str]| -> Value {
+        let output = Command::new(furrow_bin())
+            .env("FURROW_DATA_DIR", &data)
+            .env("FURROW_NO_DAEMON", "1")
+            .env("HOME", temp.path().join("home"))
+            .arg("--json")
+            .arg("--repo")
+            .arg(&tree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    run(&["watch"]);
+    // Reopening records the checkpoint verify compares against.
+    run(&["status"]);
+
+    let sound = run(&["verify"]);
+    assert_eq!(sound["repaired"], false, "{sound}");
+    assert!(sound["objects"].as_u64().unwrap() > 0);
+
+    let connection = rusqlite::Connection::open(data.join("store-v1/catalog.sqlite3")).unwrap();
+    connection
+        .execute(
+            "DELETE FROM objects WHERE id = (SELECT id FROM objects LIMIT 1)",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    let repaired = run(&["verify"]);
+    assert_eq!(repaired["repaired"], true, "{repaired}");
+    assert_eq!(run(&["verify"])["repaired"], false);
 }

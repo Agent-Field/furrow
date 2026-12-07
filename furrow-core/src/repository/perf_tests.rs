@@ -477,6 +477,35 @@ fn p3_overlay_exclusion_changes_force_a_full_screenable_capture() {
         .is_some());
 }
 
+#[test]
+fn a_git_ignored_root_plans_only_the_composed_overlay() {
+    // Git pruning the whole root keeps the workspace files out, not the composed `.cell`.
+    let f = Fixture::new();
+    let parent = f._temp.path();
+    fs::create_dir_all(parent.join(".git/objects")).unwrap();
+    fs::write(parent.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(parent.join(".gitignore"), b"tree/\n").unwrap();
+    fs::write(f.root.join(".furrowpolicy"), b"gitignore\n").unwrap();
+    let cell = parent.join("cell");
+    fs::create_dir(&cell).unwrap();
+    fs::write(cell.join("meta.json"), b"{}").unwrap();
+    let mut repo =
+        FurrowRepository::attach_timeline_in(&f.data, &f.root, Some("chat"), Some(cell.clone()))
+            .unwrap();
+    let plan = repo.capture_plan(None).unwrap();
+    let root = f.root.canonicalize().unwrap();
+    assert!(plan.paths.iter().all(|p| !p.starts_with(&root)));
+    let id = repo
+        .seal_plan(None, SnapshotTrigger::AgentRun, &plan.token)
+        .unwrap();
+    assert_eq!(
+        snapshot_bytes(&repo, &id, ".cell/meta.json"),
+        Some(b"{}".to_vec())
+    );
+    assert_eq!(snapshot_bytes(&repo, &id, "a"), None);
+    assert_eq!(snapshot_bytes(&repo, &id, ".furrowpolicy"), None);
+}
+
 fn snapshot_bytes(repo: &FurrowRepository, id: &ObjectId, path: &str) -> Option<Vec<u8>> {
     let snap: Snapshot = repo.store.read_struct(id, ObjectKind::Snapshot).unwrap();
     let entry = repo
