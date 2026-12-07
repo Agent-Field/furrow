@@ -248,7 +248,10 @@ fn capture_plan_skips_a_denied_directory_no_snapshot_holds_even_with_a_head() {
     assert_eq!(plan.skipped, [root.join("blocked")]);
 }
 
+// A path below a regular file is ENOTDIR on Unix. Windows reports it as
+// not-found, which the planner treats as a path that is gone.
 #[test]
+#[cfg(unix)]
 fn capture_plan_propagates_non_permission_io_errors() {
     let f = Fixture::new();
     let mut repo = f.attach("chat");
