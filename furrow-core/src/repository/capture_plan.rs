@@ -275,6 +275,9 @@ impl FurrowRepository {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !self.may_skip_denied(path, plan)? {
+                    return Err(anyhow::Error::new(e).context(denied_but_captured(path)));
+                }
                 plan.skipped.insert(path.to_owned());
                 return Ok(());
             }
@@ -302,6 +305,9 @@ impl FurrowRepository {
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
             {
+                if !self.may_skip_denied(path, plan)? {
+                    return Err(error.context(denied_but_captured(path)));
+                }
                 // An enumeration error can occur after some children were visited.
                 plan.candidates
                     .retain(|candidate, _| !candidate.starts_with(path));
@@ -310,6 +316,34 @@ impl FurrowRepository {
             }
             result => result,
         }
+    }
+
+    /// Whether a permission-denied path may be left out of this plan.
+    ///
+    /// A full capture rebuilds the tree from what it reads, so leaving out a
+    /// path the head snapshot already holds would record it as deleted, and
+    /// rewinding to that snapshot would delete the real files. Such a path
+    /// fails the plan, as every denied path did before skipping existed; only
+    /// a path no snapshot has captured (a privacy-protected folder, say) is
+    /// skipped. A delta capture leaves a skipped path's previous entry alone,
+    /// so it may skip any.
+    fn may_skip_denied(&self, path: &Path, plan: &PreparedPlan) -> anyhow::Result<bool> {
+        if !plan.full {
+            return Ok(true);
+        }
+        let Some(head) = plan.head else {
+            return Ok(true);
+        };
+        let Some(relative) = self.logical_path(path) else {
+            return Ok(true);
+        };
+        if relative.is_empty() {
+            return Ok(false);
+        }
+        let snapshot: Snapshot = self.store.read_struct(&head, ObjectKind::Snapshot)?;
+        Ok(self
+            .lookup_tree_path(&snapshot.root_tree, &relative)?
+            .is_none())
     }
 
     fn plan_directory_children(
@@ -393,4 +427,11 @@ impl FurrowRepository {
             .as_ref()
             .is_some_and(|plan| plan.skipped.iter().any(|skipped| path.starts_with(skipped)))
     }
+}
+
+fn denied_but_captured(path: &Path) -> String {
+    format!(
+        "{} is unreadable but an earlier snapshot captured it; skipping it would record it as deleted. Restore access and plan again",
+        path.display()
+    )
 }
