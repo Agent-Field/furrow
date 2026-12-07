@@ -3735,7 +3735,10 @@ impl FurrowRepository {
         });
         let mut root_tree = existing_root;
         for relative in dirty_directories {
-            if policy.excludes_bytes(&relative) {
+            // The snapshot root still holds the composed overlay when Git ignores
+            // the workspace itself. Its children have already been filtered.
+            let composed_root = relative.is_empty() && self.overlay.is_some();
+            if policy.excludes_bytes(&relative) && !composed_root {
                 index.remove_subtree(&relative)?;
                 continue;
             }

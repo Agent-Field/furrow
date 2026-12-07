@@ -416,8 +416,7 @@ fn a_composed_workspace_is_reopened_by_its_path() {
     assert!(!setup.root.join(".furrow").exists());
 }
 
-#[test]
-fn a_workspace_whose_root_git_ignores_still_seals_the_composed_directory() {
+fn git_ignored_overlay_setup() -> Setup {
     let setup = Setup::new();
     let parent = setup.root.parent().unwrap();
     fs::create_dir_all(parent.join(".git/objects")).unwrap();
@@ -427,12 +426,11 @@ fn a_workspace_whose_root_git_ignores_still_seals_the_composed_directory() {
     setup.write("a.txt", "secret\n");
     setup.write_cell("meta.json", "{}\n");
     setup.write_cell("turns/1.json", "{}\n");
+    setup
+}
 
-    let (repository, id) = setup.seal(setup.overlay());
-
-    assert!(blob_at(&repository, &id, ".cell/meta.json").is_some());
-    assert!(blob_at(&repository, &id, ".cell/turns/1.json").is_some());
-    let tree = root_tree(&repository, &id);
+fn assert_only_composed_directory(repository: &FurrowRepository, id: &ObjectId) {
+    let tree = root_tree(repository, id);
     let mut names = Vec::new();
     tree::for_each_entry(&repository.store, &tree, |entry| {
         names.push(String::from_utf8(entry.name).unwrap());
@@ -440,4 +438,113 @@ fn a_workspace_whose_root_git_ignores_still_seals_the_composed_directory() {
     })
     .unwrap();
     assert_eq!(names, [".cell"], "Git-ignored workspace files stay out");
+}
+
+fn sealed_bytes(repository: &FurrowRepository, id: &ObjectId, path: &str) -> Option<Vec<u8>> {
+    let target = blob_at(repository, id, path)?;
+    let blob: Blob = repository
+        .store
+        .read_struct(&target, ObjectKind::Blob)
+        .unwrap();
+    Some(
+        blob.chunks
+            .iter()
+            .flat_map(|chunk| {
+                repository
+                    .store
+                    .read_bytes(&chunk.id, ObjectKind::Chunk)
+                    .unwrap()
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn a_workspace_whose_root_git_ignores_still_seals_the_composed_directory() {
+    let setup = git_ignored_overlay_setup();
+    let (repository, id) = setup.seal(setup.overlay());
+
+    assert!(blob_at(&repository, &id, ".cell/meta.json").is_some());
+    assert!(blob_at(&repository, &id, ".cell/turns/1.json").is_some());
+    assert_only_composed_directory(&repository, &id);
+}
+
+#[test]
+fn incremental_seal_of_git_ignored_root_updates_overlay_bytes() {
+    let setup = git_ignored_overlay_setup();
+    let (mut repository, first) = setup.seal(setup.overlay());
+    assert_eq!(
+        sealed_bytes(&repository, &first, ".cell/meta.json"),
+        Some(b"{}\n".to_vec())
+    );
+
+    setup.write_cell("meta.json", "{\"updated\":true}\n");
+    let second = repository
+        .seal(None, SnapshotTrigger::AgentRun, Some(&[]))
+        .unwrap();
+
+    assert_eq!(
+        sealed_bytes(&repository, &second, ".cell/meta.json"),
+        Some(b"{\"updated\":true}\n".to_vec()),
+        "incremental snapshot must contain the updated overlay bytes"
+    );
+    assert_only_composed_directory(&repository, &second);
+}
+
+#[test]
+fn incremental_seal_of_git_ignored_root_adds_overlay_file() {
+    let setup = git_ignored_overlay_setup();
+    let (mut repository, first) = setup.seal(setup.overlay());
+    assert!(blob_at(&repository, &first, ".cell/turns/2.json").is_none());
+
+    setup.write_cell("turns/2.json", "{\"new\":true}\n");
+    let second = repository
+        .seal(None, SnapshotTrigger::AgentRun, Some(&[]))
+        .unwrap();
+
+    assert_eq!(
+        sealed_bytes(&repository, &second, ".cell/turns/2.json"),
+        Some(b"{\"new\":true}\n".to_vec()),
+        "incremental snapshot must contain the new overlay file"
+    );
+    assert_only_composed_directory(&repository, &second);
+}
+
+#[test]
+fn incremental_seal_of_git_ignored_root_removes_deleted_overlay_file() {
+    let setup = git_ignored_overlay_setup();
+    let (mut repository, first) = setup.seal(setup.overlay());
+    assert!(blob_at(&repository, &first, ".cell/turns/1.json").is_some());
+
+    fs::remove_file(setup.cell.join("turns/1.json")).unwrap();
+    let second = repository
+        .seal(None, SnapshotTrigger::AgentRun, Some(&[]))
+        .unwrap();
+
+    assert!(
+        blob_at(&repository, &second, ".cell/turns/1.json").is_none(),
+        "incremental snapshot must omit the deleted overlay file"
+    );
+    assert_only_composed_directory(&repository, &second);
+}
+
+#[test]
+fn incremental_seal_of_git_ignored_root_with_plan_updates_overlay_bytes() {
+    let setup = git_ignored_overlay_setup();
+    let (mut repository, _) = setup.seal(setup.overlay());
+
+    setup.write_cell("meta.json", "{\"planned\":true}\n");
+    let plan = repository.capture_plan(Some(&[])).unwrap();
+    assert!(!plan.full);
+    assert!(plan.paths.contains(&setup.cell.join("meta.json")));
+    let second = repository
+        .seal_plan(None, SnapshotTrigger::AgentRun, &plan.token)
+        .unwrap();
+
+    assert_eq!(
+        sealed_bytes(&repository, &second, ".cell/meta.json"),
+        Some(b"{\"planned\":true}\n".to_vec()),
+        "planned incremental snapshot must contain the updated overlay bytes"
+    );
+    assert_only_composed_directory(&repository, &second);
 }
