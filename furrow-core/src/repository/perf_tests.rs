@@ -248,6 +248,54 @@ fn capture_plan_skips_a_denied_directory_no_snapshot_holds_even_with_a_head() {
     assert_eq!(plan.skipped, [root.join("blocked")]);
 }
 
+#[test]
+#[cfg(unix)]
+fn capture_plan_refuses_a_delta_that_recaptures_a_directory_holding_a_denied_path() {
+    // A delta that recaptures `dir` rebuilds it from what it can read. An entry
+    // the head holds below it, left out for a denied listing, would be recorded
+    // as deleted, so the plan fails rather than skip it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let private = f.root.join("dir/private");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("file"), b"captured earlier").unwrap();
+    fs::write(f.root.join("dir/visible"), b"v1").unwrap();
+    let mut repo = f.attach("chat");
+    let first = seal(&mut repo);
+    fs::write(f.root.join("dir/visible"), b"v2").unwrap();
+    let permissions = fs::metadata(&private).unwrap().permissions();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    let from_above = repo.capture_plan(Some(&[PathBuf::from("dir")]));
+    let named_below_a_hint =
+        repo.capture_plan(Some(&[PathBuf::from("dir/private"), PathBuf::from("dir")]));
+    fs::set_permissions(&private, permissions).unwrap();
+    for refused in [from_above, named_below_a_hint] {
+        let error = refused.expect_err("a captured directory must not be skipped");
+        assert!(
+            format!("{error:#}").contains("earlier snapshot captured it"),
+            "{error:#}"
+        );
+    }
+
+    // With access back the delta succeeds and the entry the head holds stays.
+    let plan = repo.capture_plan(Some(&[PathBuf::from("dir")])).unwrap();
+    assert!(plan.skipped.is_empty());
+    let second = repo
+        .seal_plan(None, SnapshotTrigger::AgentRun, &plan.token)
+        .unwrap();
+    let diff = repo
+        .diff_snapshot_pair("delta".into(), first, second)
+        .unwrap();
+    let changed: Vec<_> = diff.changes.iter().map(|c| c.path.as_str()).collect();
+    assert!(changed.contains(&"dir/visible"), "{changed:?}");
+    assert!(
+        !changed.iter().any(|path| path.starts_with("dir/private")),
+        "{changed:?}"
+    );
+}
+
 // A path below a regular file is ENOTDIR on Unix. Windows reports it as
 // not-found, which the planner treats as a path that is gone.
 #[test]
