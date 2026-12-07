@@ -296,6 +296,29 @@ fn capture_plan_refuses_a_delta_that_recaptures_a_directory_holding_a_denied_pat
     );
 }
 
+#[test]
+#[cfg(unix)]
+fn a_plan_made_against_another_head_does_not_seal() {
+    // The plan decided what to omit by reading its head. If the snapshot's
+    // parent is another head, sealing it would record the difference as deletions.
+    let f = Fixture::new();
+    let mut repo = f.attach("chat");
+    seal(&mut repo);
+    let plan = repo.capture_plan(None).unwrap();
+    let file = repo
+        .workspace_data_dir()
+        .join("capture-plans")
+        .join(format!("{}.json", plan.token));
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    stored["head"] = serde_json::Value::Null;
+    *repo.capture_scope.borrow_mut() = Some(serde_json::from_value(stored).unwrap());
+    let error = repo
+        .seal(None, SnapshotTrigger::AgentRun, None)
+        .expect_err("a plan for another head must not seal");
+    repo.capture_scope.borrow_mut().take();
+    assert!(format!("{error:#}").contains("stale"), "{error:#}");
+}
+
 // A path below a regular file is ENOTDIR on Unix. Windows reports it as
 // not-found, which the planner treats as a path that is gone.
 #[test]

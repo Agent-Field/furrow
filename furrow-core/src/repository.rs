@@ -752,6 +752,12 @@ impl FurrowRepository {
             Some(parent) => Some(parent),
             None => self.store.workspace_head(&self.workspace_id)?,
         };
+        if let Some(plan) = self.capture_scope.borrow().as_ref() {
+            // The plan decided what it may omit by reading the head it was made
+            // against. A snapshot whose parent is another head would record the
+            // difference as a deletion.
+            anyhow::ensure!(plan.head() == parent, "capture plan is stale; re-plan");
+        }
         let policy = self.load_policy()?;
         let (mut tracked, mut watermark) = self.tracked_changes()?;
         if changed_paths.is_none() && self.prepare_full_tracking() {

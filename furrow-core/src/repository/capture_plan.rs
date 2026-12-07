@@ -108,6 +108,13 @@ pub fn prune_abandoned_plans(store_root: &Path) {
     }
 }
 
+impl PreparedPlan {
+    /// The head the plan was made against.
+    pub(super) fn head(&self) -> Option<ObjectId> {
+        self.head
+    }
+}
+
 impl FurrowRepository {
     /// Plans enumerate names and metadata, never file contents to be captured.
     pub fn capture_plan(&self, changed: Option<&[PathBuf]>) -> anyhow::Result<CapturePlan> {
