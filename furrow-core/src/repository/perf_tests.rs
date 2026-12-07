@@ -114,7 +114,7 @@ fn capture_plan_skips_permission_denied_directories() {
     fs::write(blocked.join("hidden"), b"unreadable subtree").unwrap();
     let mut repo = f.attach("chat");
     let permissions = fs::metadata(&blocked).unwrap().permissions();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     assert_eq!(
         fs::read_dir(&blocked).unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
@@ -154,7 +154,7 @@ fn capture_plan_skips_permission_denied_entries_in_a_delta() {
     let mut repo = f.attach("chat");
     seal(&mut repo);
     let permissions = fs::metadata(&blocked).unwrap().permissions();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     let result = repo.capture_plan(Some(&[
         PathBuf::from("a"),
         PathBuf::from("blocked/nested/hidden"),
