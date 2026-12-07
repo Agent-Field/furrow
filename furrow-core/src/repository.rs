@@ -3735,7 +3735,10 @@ impl FurrowRepository {
         });
         let mut root_tree = existing_root;
         for relative in dirty_directories {
-            if policy.excludes_bytes(&relative) {
+            // The snapshot root still holds the composed overlay when Git ignores
+            // the workspace itself. Its children have already been filtered.
+            let composed_root = relative.is_empty() && self.overlay.is_some();
+            if policy.excludes_bytes(&relative) && !composed_root {
                 index.remove_subtree(&relative)?;
                 continue;
             }
@@ -3799,10 +3802,10 @@ impl FurrowRepository {
             .context("directory is outside the tree")?;
         let mut tree = tree::Builder::new(&self.store);
 
-        let tracked = policy.tracked_children(&relative);
+        let tracked = self.tracked_children(path, &relative, policy);
         let tracked_only = tracked.is_some();
-        let children: Box<dyn Iterator<Item = std::io::Result<OsString>>> = match tracked {
-            Some(names) => Box::new(names.into_iter().map(Ok)),
+        let children = match tracked {
+            Some(names) => names,
             None => self.children(path)?,
         };
         for child_name in children {
@@ -3856,11 +3859,18 @@ impl FurrowRepository {
         // Windows supplies metadata with FindFirstFile/FindNextFile. Feed the
         // existing disk-backed index directly, then build in its byte order;
         // sorting names first would discard that metadata and reopen each file.
+        let overlay = self
+            .overlay
+            .as_ref()
+            .filter(|overlay| path == self.root && overlay.source().is_dir());
         if let Some(names) = policy.tracked_children(&relative) {
             let listed = fs::read_dir(path)?
                 .map(|entry| entry.map(|entry| (entry.file_name(), entry)))
                 .collect::<std::io::Result<std::collections::HashMap<_, _>>>()?;
             for name in names {
+                if overlay.is_some() && name.as_bytes() == overlay::NAME {
+                    continue;
+                }
                 let child_path = path.join(name);
                 let child_relative = self
                     .logical_path(&child_path)
@@ -3898,13 +3908,16 @@ impl FurrowRepository {
                     index.upsert(&child_relative, &relative, &entry)?;
                 }
             }
+            if let Some(overlay) = overlay {
+                if !policy.excludes_bytes(overlay::NAME) {
+                    if let Some(entry) = self.capture_path_entry(overlay.source(), index, policy)? {
+                        index.upsert(overlay::NAME, &relative, &entry)?;
+                    }
+                }
+            }
             let tree_id = self.rebuild_indexed_directory(index, &relative)?;
             return Ok(tree_id);
         }
-        let overlay = self
-            .overlay
-            .as_ref()
-            .filter(|overlay| path == self.root && overlay.source().is_dir());
         for child in fs::read_dir(path)? {
             let child = child?;
             if overlay.is_some() && child.file_name().as_bytes() == overlay::NAME {
@@ -3988,6 +4001,24 @@ impl FurrowRepository {
         names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let names = names.into_iter().map(Ok);
         Ok(match &self.overlay {
+            Some(overlay) if path == self.root && overlay.source().is_dir() => {
+                Box::new(WithOverlay::new(names))
+            }
+            _ => Box::new(names),
+        })
+    }
+
+    /// The names Git still tracks under a directory it ignores, or None when
+    /// the walk lists the directory itself. The root's overlay is composed, not
+    /// a workspace file, so Git ignoring the root does not drop it.
+    fn tracked_children(
+        &self,
+        path: &Path,
+        relative: &[u8],
+        policy: &CapturePolicy,
+    ) -> Option<Box<dyn Iterator<Item = std::io::Result<OsString>>>> {
+        let names = policy.tracked_children(relative)?.into_iter().map(Ok);
+        Some(match &self.overlay {
             Some(overlay) if path == self.root && overlay.source().is_dir() => {
                 Box::new(WithOverlay::new(names))
             }

@@ -287,11 +287,10 @@ impl FurrowRepository {
         let relative = self
             .logical_path(path)
             .context("plan directory outside tree")?;
-        let children: Box<dyn Iterator<Item = std::io::Result<OsString>>> =
-            match policy.tracked_children(&relative) {
-                Some(names) => Box::new(names.into_iter().map(Ok)),
-                None => self.children(path)?,
-            };
+        let children = match self.tracked_children(path, &relative, policy) {
+            Some(names) => names,
+            None => self.children(path)?,
+        };
         for name in children {
             let child = self.child_path(path, &name?);
             if child.starts_with(self.store.root()) || child == self.root.join(".furrow") {
