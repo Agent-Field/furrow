@@ -339,11 +339,18 @@ fn path_rewind_restores_ignored_secret_without_touching_new_work() {
         b"TOKEN=destroyed\n"
     );
 
-    fixture
+    let applied = fixture
         .furrow()
-        .args(["rewind", &snapshot, "--paths", ".env", "--yes"])
+        .args(["--json", "rewind", &snapshot, "--paths", ".env", "--yes"])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let applied: Value = serde_json::from_slice(&applied).unwrap();
+    assert_eq!(applied["restored"], snapshot);
+    assert_eq!(applied["changes"], 1);
+    assert_eq!(applied["pre_rewind_snapshot"].as_str().unwrap().len(), 64);
     assert_eq!(
         fs::read(fixture.repo.join(".env")).unwrap(),
         b"TOKEN=original\n"
@@ -351,6 +358,35 @@ fn path_rewind_restores_ignored_secret_without_touching_new_work() {
     assert_eq!(
         fs::read(fixture.repo.join("later.txt")).unwrap(),
         b"keep this\n"
+    );
+}
+
+// A JSON caller reads stdout as one result document. A rewind that is refused
+// for lack of --yes applies nothing and must leave stdout empty, so the plan it
+// would have applied cannot be mistaken for that result.
+#[test]
+fn json_rewind_refused_without_yes_prints_nothing_and_changes_nothing() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.watch();
+    fs::write(fixture.repo.join(".env"), b"TOKEN=destroyed\n").unwrap();
+
+    let refused = fixture
+        .furrow()
+        .args(["--json", "rewind", &snapshot, "--paths", ".env"])
+        .assert()
+        .failure();
+    let output = refused.get_output();
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay empty, got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("non-interactive rewind requires --yes")
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join(".env")).unwrap(),
+        b"TOKEN=destroyed\n"
     );
 }
 
