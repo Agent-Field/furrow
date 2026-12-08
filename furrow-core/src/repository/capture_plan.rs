@@ -320,6 +320,9 @@ impl FurrowRepository {
             Err(error)
                 if error.downcast_ref::<DeniedButCaptured>().is_none()
                     && error
+                        .downcast_ref::<crate::sorted_dir::SpillError>()
+                        .is_none()
+                    && error
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
             {
