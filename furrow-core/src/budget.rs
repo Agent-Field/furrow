@@ -10,6 +10,9 @@ const PRESSURE_FILE: &str = "budget-pressure.json";
 const DEFAULT_MAX_STORE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const DEFAULT_RESERVED_FREE_BYTES: u64 = 512 * 1024 * 1024;
 const RETRY_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
+/// A large store must also grow by one part in this many, because each attempt
+/// walks everything it holds.
+const RETRY_GROWTH_FRACTION: u64 = 8;
 const RETRY_AFTER_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,8 +116,9 @@ pub fn should_retry(store_root: &Path, physical_bytes: u64) -> anyhow::Result<bo
     }
     let attempt: PressureAttempt = serde_json::from_slice(&fs::read(path)?)?;
     let now = now()?;
+    let growth = RETRY_GROWTH_BYTES.max(attempt.physical_bytes / RETRY_GROWTH_FRACTION);
     Ok(
-        physical_bytes >= attempt.physical_bytes.saturating_add(RETRY_GROWTH_BYTES)
+        physical_bytes >= attempt.physical_bytes.saturating_add(growth)
             || now.saturating_sub(attempt.attempted_at) >= RETRY_AFTER_SECONDS,
     )
 }
@@ -137,7 +141,7 @@ pub fn record_attempt(
     )
 }
 
-fn clear_pressure(store_root: &Path) -> anyhow::Result<()> {
+pub(crate) fn clear_pressure(store_root: &Path) -> anyhow::Result<()> {
     let path = store_root.join(PRESSURE_FILE);
     if path.exists() {
         fs::remove_file(path)?;

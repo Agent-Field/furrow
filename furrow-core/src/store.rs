@@ -40,6 +40,9 @@ pub struct IndexCheck {
     pub repaired: bool,
 }
 
+/// Automatic collection runs only when it frees at least one part in this many.
+const MIN_RECLAIM_FRACTION: u64 = 10;
+
 #[derive(Clone)]
 pub struct ObjectStore {
     root: PathBuf,
@@ -1013,9 +1016,7 @@ impl ObjectStore {
         fault::point("seal.logged");
         self.index_ref_record(workspace_id, &record)?;
         fault::point("seal.indexed");
-        if let Err(error) = self.enforce_budget(false) {
-            eprintln!("warning: automatic store-budget enforcement failed: {error:#}");
-        }
+        self.enforce_budget_after_write();
         Ok(())
     }
 
@@ -1119,6 +1120,24 @@ impl ObjectStore {
         self.budget_status()
     }
 
+    /// Brings an oversized store back under its budget once a capture has
+    /// ended, whether or not it published: one that failed leaves records no
+    /// snapshot needs. Inside a maintenance section it does nothing, because
+    /// collection needs the store to itself; whoever opened the section calls
+    /// it again after. A failure here is only reported.
+    pub fn enforce_budget_after_write(&mut self) {
+        if self.maintenance.depth.get() > 0 {
+            return;
+        }
+        if let Err(error) = self.enforce_budget(false) {
+            eprintln!("warning: automatic store-budget enforcement failed: {error:#}");
+        }
+    }
+
+    pub(crate) fn defers_durability(&self) -> bool {
+        self.deferred.get()
+    }
+
     pub fn enforce_budget(&mut self, force: bool) -> anyhow::Result<Option<GcReport>> {
         let _operation = crate::writer_wait::Operation::start();
         let before = self.budget_status()?;
@@ -1127,6 +1146,15 @@ impl ObjectStore {
             return Ok(None);
         }
         if !force && !budget::should_retry(&self.root, before.physical_bytes)? {
+            return Ok(None);
+        }
+        // Compaction rewrites everything it keeps, so a store that is full of
+        // wanted snapshots is left alone until there is something to gain.
+        if !force
+            && gc::collect(self, true)?.reclaimed_bytes
+                < before.physical_bytes / MIN_RECLAIM_FRACTION
+        {
+            budget::record_attempt(&self.root, before.physical_bytes, false)?;
             return Ok(None);
         }
         let report = gc::collect(self, false)?;
@@ -1177,7 +1205,9 @@ impl ObjectStore {
             if entry.file_type()?.is_file()
                 && entry.path().extension() == Some(std::ffi::OsStr::new("agp"))
             {
-                physical_bytes += entry.metadata()?.len();
+                // Not `entry.metadata()`: a Windows directory listing keeps the
+                // old length while a writer still holds the pack open.
+                physical_bytes += fs::metadata(entry.path())?.len();
             }
         }
         Ok(StoreStats {
@@ -1782,6 +1812,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_full_store_with_nothing_to_reclaim_is_not_rewritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ObjectStore::open(directory.path().to_owned()).unwrap();
+        store.configure_budget(Some(1), Some(0)).unwrap();
+        let chunk = store.put_bytes(ObjectKind::Chunk, &[7; 4096]).unwrap();
+        // Everything unreferenced goes on the first pass, the pack included.
+        store.enforce_budget_after_write();
+        assert!(store.catalog.object(&chunk).unwrap().is_none());
+        let pack = store.active_pack.borrow().clone();
+        assert_ne!(pack, INITIAL_PACK_NAME);
+
+        budget::clear_pressure(directory.path()).unwrap();
+        assert!(store.enforce_budget(false).unwrap().is_none());
+        assert_eq!(*store.active_pack.borrow(), pack);
     }
 
     #[test]

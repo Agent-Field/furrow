@@ -87,13 +87,17 @@ impl Writer {
                                 )
                             }
                         };
-                        if handles.values().any(Handle::pending) {
+                        let wrote = handles.values().any(Handle::pending);
+                        if wrote {
                             flusher.dirty.store(true, Ordering::SeqCst);
                             for handle in handles.values_mut() {
                                 handle.mark_clean();
                             }
                         }
                         let _ = job.reply.send(result);
+                        if wrote {
+                            enforce_budget(&mut handles);
+                        }
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         // Off the request path: only a writer that has been quiet
@@ -118,6 +122,20 @@ impl Writer {
             }
         });
         Self { jobs, thread }
+    }
+}
+
+/// Runs after the reply, so no caller waits for a collection its own capture
+/// made necessary.
+fn enforce_budget(handles: &mut HashMap<Target, Handle>) {
+    let _operation = furrow::writer_wait::Operation::start();
+    // Every handle shares one store.
+    let Some(handle) = handles.values_mut().next() else {
+        return;
+    };
+    match handle.store() {
+        Ok(store) => store.clone().enforce_budget_after_write(),
+        Err(error) => eprintln!("budget check failed: {error:#}"),
     }
 }
 
@@ -698,5 +716,52 @@ mod tests {
         );
         assert!(fresh.exists(), "a plan a caller may still seal was removed");
         router.close();
+    }
+
+    #[test]
+    fn a_seal_in_a_store_over_its_budget_collects_what_no_snapshot_needs() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("work");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("file"), b"kept").unwrap();
+        let target = Target {
+            data_dir: temp.path().join("data"),
+            tree: tree.canonicalize().unwrap(),
+            cell_dir: None,
+            timeline: Some("chat".into()),
+        };
+        let root = furrow::repository::store_path(&target.data_dir);
+        let mut store = furrow::store::ObjectStore::open(root.clone()).unwrap();
+        store.configure_budget(Some(1024 * 1024), Some(0)).unwrap();
+        // What captures that never finished leave: objects no snapshot names.
+        for n in 0..4_u8 {
+            store
+                .put_bytes(furrow::model::ObjectKind::Chunk, &vec![n; 1024 * 1024])
+                .unwrap();
+        }
+        drop(store);
+
+        let size = || -> u64 {
+            std::fs::read_dir(root.join("packs"))
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().map_or(0, |m| m.len()))
+                .sum()
+        };
+        assert!(size() > 4 * 1024 * 1024);
+        let router = Router::new();
+        let seal = crate::verbs::lookup("seal").unwrap();
+        router.submit(target.clone(), seal, json!({})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size() > 1024 * 1024 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(size() < 1024 * 1024, "the store stayed at {} bytes", size());
+
+        // The retained session goes on sealing into the compacted pack.
+        std::fs::write(tree.join("file"), b"changed").unwrap();
+        router.submit(target, seal, json!({})).unwrap();
+        router.close();
+        let store = furrow::store::ObjectStore::open(root).unwrap();
+        assert!(!store.verify_index(true).unwrap().repaired);
     }
 }

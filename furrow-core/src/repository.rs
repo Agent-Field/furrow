@@ -747,6 +747,29 @@ impl FurrowRepository {
         merge_parents: Vec<ObjectId>,
         parent_override: Option<ObjectId>,
     ) -> anyhow::Result<ObjectId> {
+        let result = self.capture_and_publish(
+            label,
+            trigger,
+            changed_paths,
+            merge_parents,
+            parent_override,
+        );
+        // A deferred capture is answered first; its daemon enforces the budget
+        // once the caller is no longer waiting.
+        if !self.store.defers_durability() {
+            self.store.enforce_budget_after_write();
+        }
+        result
+    }
+
+    fn capture_and_publish(
+        &mut self,
+        label: Option<String>,
+        trigger: SnapshotTrigger,
+        changed_paths: Option<&[PathBuf]>,
+        merge_parents: Vec<ObjectId>,
+        parent_override: Option<ObjectId>,
+    ) -> anyhow::Result<ObjectId> {
         let _maintenance = self.store.acquire_maintenance_shared()?;
         let parent = match parent_override {
             Some(parent) => Some(parent),
