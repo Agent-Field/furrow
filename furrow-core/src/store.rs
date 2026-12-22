@@ -52,6 +52,8 @@ pub struct ObjectStore {
     deferred: Cell<bool>,
     append_pack: Rc<RefCell<Option<(String, File)>>>,
     known_end: Rc<Cell<u64>>,
+    /// A failed batch left records in the pack that the index does not list.
+    index_behind: Rc<Cell<bool>>,
     /// Whether a failed read has already had its index rescanned this session.
     healed: Rc<Cell<bool>>,
     group: Rc<RefCell<Option<GroupCommit>>>,
@@ -341,6 +343,7 @@ impl ObjectStore {
             deferred: Cell::new(false),
             append_pack: Default::default(),
             known_end: Rc::new(Cell::new(0)),
+            index_behind: Rc::new(Cell::new(false)),
             healed: Default::default(),
             group: Default::default(),
         };
@@ -936,7 +939,14 @@ impl ObjectStore {
     /// frontier and rebuilds the advisory catalog from packs and references.
     pub fn batched<T>(&self, write: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         let _operation = crate::writer_wait::Operation::start();
-        self.catalog.batch(|| {
+        if self.index_behind.get() {
+            // In a transaction of its own, so another failed batch does not
+            // roll it back and read the same records again.
+            let _maintenance = self.acquire_maintenance_shared()?;
+            self.recover_pack()?;
+            self.index_behind.set(false);
+        }
+        let result = self.catalog.batch(|| {
             let value = write()?;
             fault::point("seal.captured");
             if !self.deferred.get() {
@@ -947,7 +957,16 @@ impl ObjectStore {
             }
             fault::point("seal.packed");
             Ok(value)
-        })
+        });
+        if result.is_err() {
+            // The rollback took the index rows of records that are still in the
+            // pack. Left alone, a retry in this process would find none of them
+            // and append every one again, without limit.
+            self.unsynced.take();
+            self.known_end.set(u64::MAX);
+            self.index_behind.set(true);
+        }
+        result
     }
 
     pub fn cached_directory(
@@ -1708,6 +1727,61 @@ mod tests {
         );
         drop(store);
         (directory, first, second, verified_len)
+    }
+
+    #[test]
+    fn a_retried_capture_does_not_append_what_the_failed_one_already_wrote() {
+        for deferred in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = ObjectStore::open(directory.path().to_owned()).unwrap();
+            if deferred {
+                store.defer_durability().unwrap();
+            }
+            let pack = directory.path().join("packs").join(INITIAL_PACK_NAME);
+            let write = || -> anyhow::Result<Vec<ObjectId>> {
+                (0..8_u8)
+                    .map(|n| store.put_bytes(ObjectKind::Chunk, &vec![n; 64 * 1024]))
+                    .collect()
+            };
+
+            let interrupted: anyhow::Result<()> = store.batched(|| {
+                write()?;
+                anyhow::bail!("deadline exceeded")
+            });
+            assert!(interrupted.is_err());
+            let written = fs::metadata(&pack).unwrap().len();
+
+            for _ in 0..3 {
+                let again: anyhow::Result<()> = store.batched(|| {
+                    write()?;
+                    anyhow::bail!("deadline exceeded")
+                });
+                assert!(again.is_err());
+            }
+            let ids = store.batched(write).unwrap();
+            store.sync().unwrap();
+            assert_eq!(
+                fs::metadata(&pack).unwrap().len(),
+                written,
+                "deferred={deferred}: a retry appended records the pack already held"
+            );
+            let checkpoint = store
+                .catalog
+                .pack_checkpoint(INITIAL_PACK_NAME)
+                .unwrap()
+                .unwrap();
+            assert_eq!(checkpoint.verified_len, written);
+            assert_eq!(checkpoint.object_count, ids.len() as u64);
+
+            drop(store);
+            let store = ObjectStore::open(directory.path().to_owned()).unwrap();
+            for (n, id) in ids.iter().enumerate() {
+                assert_eq!(
+                    store.read_bytes(id, ObjectKind::Chunk).unwrap(),
+                    vec![n as u8; 64 * 1024]
+                );
+            }
+        }
     }
 
     #[test]
