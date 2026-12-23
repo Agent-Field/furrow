@@ -1,6 +1,7 @@
 //! Bytewise directory ordering with bounded memory for very large directories.
 
 use crate::platform::{OsStrExt, OsStringExt};
+use anyhow::Context;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ffi::OsString;
@@ -9,6 +10,17 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const NAMES_PER_RUN: usize = 8 * 1024;
+
+/// Context attached to I/O errors from the sort-spill temp file so callers
+/// do not mistake them for errors reading the directory itself.
+#[derive(Debug)]
+pub struct SpillError;
+
+impl std::fmt::Display for SpillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sort-spill temp file")
+    }
+}
 
 pub struct SortedDirectory {
     inner: SortedDirectoryInner,
@@ -52,7 +64,7 @@ impl SortedDirectory {
         for entry in std::fs::read_dir(path)? {
             names.push(entry?.file_name());
             if names.len() == NAMES_PER_RUN {
-                runs.push(spill_run(&mut names)?);
+                runs.push(spill_run(&mut names).context(SpillError)?);
             }
         }
 
@@ -63,13 +75,13 @@ impl SortedDirectory {
             });
         }
         if !names.is_empty() {
-            runs.push(spill_run(&mut names)?);
+            runs.push(spill_run(&mut names).context(SpillError)?);
         }
 
         let mut readers: Vec<_> = runs.into_iter().map(BufReader::new).collect();
         let mut heap = BinaryHeap::new();
         for (run, reader) in readers.iter_mut().enumerate() {
-            if let Some(name) = read_name(reader)? {
+            if let Some(name) = read_name(reader).context(SpillError)? {
                 heap.push(HeapName { name, run });
             }
         }

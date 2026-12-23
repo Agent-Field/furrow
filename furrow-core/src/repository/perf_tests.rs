@@ -250,6 +250,67 @@ fn capture_plan_skips_a_denied_directory_no_snapshot_holds_even_with_a_head() {
 
 #[test]
 #[cfg(unix)]
+fn capture_plan_fails_on_sort_spill_temp_file_permission_denied() {
+    if let (Some(root), Some(data)) = (
+        std::env::var_os("FURROW_SORT_SPILL_CHILD_ROOT"),
+        std::env::var_os("FURROW_SORT_SPILL_CHILD_DATA"),
+    ) {
+        let repo = FurrowRepository::attach_timeline_in(
+            Path::new(&data),
+            Path::new(&root),
+            Some("chat"),
+            None,
+        )
+        .unwrap();
+        let error = repo
+            .capture_plan(None)
+            .expect_err("a sort-spill temp file permission error must fail capture planning");
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{error:#}"
+        );
+        return;
+    }
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    let large = f.root.join("large");
+    fs::create_dir(&large).unwrap();
+    for index in 0..=8 * 1024 {
+        File::create(large.join(format!("e{index:05}"))).unwrap();
+    }
+    let readonly_tmp = f._temp.path().join("readonly_tmp");
+    fs::create_dir(&readonly_tmp).unwrap();
+    let permissions = fs::metadata(&readonly_tmp).unwrap().permissions();
+    fs::set_permissions(&readonly_tmp, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "repository::perf_tests::capture_plan_fails_on_sort_spill_temp_file_permission_denied",
+            "--nocapture",
+        ])
+        .env("TMPDIR", &readonly_tmp)
+        .env("FURROW_SORT_SPILL_CHILD_ROOT", &f.root)
+        .env("FURROW_SORT_SPILL_CHILD_DATA", &f.data)
+        .output()
+        .unwrap();
+
+    fs::set_permissions(&readonly_tmp, permissions).unwrap();
+    assert!(
+        output.status.success(),
+        "child test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn capture_plan_refuses_a_delta_that_recaptures_a_directory_holding_a_denied_path() {
     // A delta that recaptures `dir` rebuilds it from what it can read. An entry
     // the head holds below it, left out for a denied listing, would be recorded
